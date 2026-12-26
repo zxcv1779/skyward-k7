@@ -1,0 +1,80 @@
+name: build-k7
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y lz4 cpio python3 zip
+
+      - name: Rust 1.100.0 and aarch64 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-linux-android
+
+      - name: Android NDK r29
+        run: |
+          set -e
+          curl -fL --retry 3 -o "$RUNNER_TEMP/ndk.zip" https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r29" >> "$GITHUB_ENV"
+
+      - name: Fetch upstream Skyward and apply K7 patches
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 3 -o upstream.tar.gz https://codeload.github.com/kirklin/skyward/tar.gz/99785c206255ca791ecbda7babbb6be8f42b0d2b
+          mkdir -p src
+          tar xzf upstream.tar.gz -C src --strip-components=1
+          python3 k7-apply.py src
+
+      - name: Cross-compile skyward for aarch64-linux-android
+        run: |
+          set -e
+          NDK="$ANDROID_NDK_HOME"
+          SYSROOT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          BUILTINS=$(dirname "$(find "$NDK/toolchains/llvm/prebuilt/linux-x86_64/lib/clang" -name 'libclang_rt.builtins-aarch64-android.a' | head -1)")
+          CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          printf '#!/bin/sh\nexec "%s" --target=aarch64-linux-android30 --sysroot="%s" -rtlib=compiler-rt -L"%s" "$@"\n' \
+            "$CLANG" "$SYSROOT" "$BUILTINS" > /tmp/cc-aarch64.sh
+          chmod +x /tmp/cc-aarch64.sh
+          export CC_aarch64_linux_android=/tmp/cc-aarch64.sh
+          export CXX_aarch64_linux_android=/tmp/cc-aarch64.sh
+          export AR_aarch64_linux_android=ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=/tmp/cc-aarch64.sh
+          export SKYWARD_RELEASE="0.6.1-k7"
+          cd src
+          cargo build --release -p skyward --target aarch64-linux-android
+
+      - name: Bundle binaries, fonts and configs for local packaging
+        run: |
+          set -e
+          mkdir -p dist/bundle
+          cp src/target/aarch64-linux-android/release/skyward dist/bundle/skyward
+          chmod 755 dist/bundle/skyward
+          cp src/resources/fonts/MiSansVF.ttf dist/bundle/MiSansVF.ttf
+          cp src/resources/fonts/KirkMono-Regular.ttf dist/bundle/KirkMono-Regular.ttf
+          cp src/resources/fonts/KirkMono-OFL.txt dist/bundle/KirkMono-OFL.txt
+          cp src/crates/skyward-pack/src/task_profiles.json dist/bundle/task_profiles.json
+          cp src/crates/skyward-pack/src/mtp.rc dist/bundle/mtp.rc
+          cp k7-device.toml dist/bundle/k7-device.toml
+          ls -lh dist/bundle
+          cd dist/bundle && zip -9 ../skyward-k7-bundle.zip *
+
+      - name: Publish Release with bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" dist/skyward-k7-bundle.zip --title "Skyward K7 CI build $TAG" --notes "Cross-compiled Skyward binary and font bundle for OPPO K7 (PCLM50). Commit $GITHUB_SHA"
