@@ -1,0 +1,15 @@
+[device]
+codename = "PCLM50"
+brand = "OPPO"
+model = "OPPO K7"
+ab = false
+os_version_prop = "ro.build.display.id"
+
+[display]
+width = 1080
+height = 2400
+density = 400
+
+[modules]
+sources = []
+load = []
